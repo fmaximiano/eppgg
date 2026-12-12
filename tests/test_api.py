@@ -187,3 +187,63 @@ def test_hypotheses_tab_level_vi_table_and_assets(client):
     assert table[-1]=={'grade':'J','salary':'16378.63','points':3410,'variable_points':1705}
     for asset in ('hypotheses.js','app.js','style.css'):
         assert client.get('/static/'+asset).status_code==200
+
+
+def test_batch_reads_versions_once_and_preserves_retroactive_totals(client):
+    from sqlalchemy import event
+
+    scenarios = [{'mode': 'real', 'level': level} for level in ('I', 'II', 'III')]
+    entries = [[dict(s, competence=f'2026-{month:02d}') for s in scenarios[:2]]
+               for month in range(1, 13)]
+    queries = []
+    engine = client.app.state.sessions.kw['bind']
+
+    @event.listens_for(engine, 'before_cursor_execute')
+    def count_queries(conn, cursor, statement, *args):
+        queries.append(statement)
+
+    for path, payload in [
+        ('compare', {'scenarios': scenarios}),
+        ('commission-options', dict(scenarios[0], commission='DAD-6', remuneration_option='b')),
+        ('retroactive', {'entries': entries}),
+        ('retroactive?summary=true', {'entries': entries}),
+    ]:
+        queries.clear()
+        response = client.post('/api/' + path, json=payload)
+        assert response.status_code == 200
+        assert len(queries) == 1
+        if path == 'retroactive':
+            full = response.json()
+            for row in full['entries']:
+                assert row.pop('before')['annual']
+                assert row.pop('after')['annual']
+        if path.endswith('?summary=true'):
+            assert response.json() == full
+
+    queries.clear()
+    catalog = client.get('/api/sources?catalog_only=true').json()
+    assert not queries
+    assert catalog == {'catalog': client.get('/api/sources').json()['catalog']}
+
+
+def test_cached_versions_follow_new_imports_and_are_isolated_per_database(client, tmp_path):
+    from app.database import initialize
+
+    payload = {'mode': 'real'}
+    initial = client.post('/api/calculate', json=payload).json()
+    engine, other_sessions = create_db('sqlite:///' + str(tmp_path / 'other.db'))
+    initialize(engine, other_sessions)
+    for sessions, amount in [(client.app.state.sessions, '5000'), (other_sessions, '6000')]:
+        with sessions() as session:
+            p = resolve_parameters(session, '2026-10', 'real').model_copy(deep=True)
+            p.supersedes.append(p.version)
+            p.version = 'new-table'
+            p.positions[0].salary = D(amount)
+            store_parameters(session, p)
+        with sessions() as session:
+            assert resolve_parameters(session, '2026-10', 'real').positions[0].salary == D(amount)
+    engine.dispose()
+    updated = client.post('/api/calculate', json=payload).json()
+    assert updated['parameters']['version'] == 'new-table'
+    assert updated['monthly']['gross'] != initial['monthly']['gross']
+    assert client.get('/api/parameters?mode=real').json()['positions'][0]['salary'] == '5000'

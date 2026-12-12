@@ -6,6 +6,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -14,7 +15,7 @@ from sqlalchemy import select
 
 from .calculator import CalculationError, calculate, money
 from .career import project, simulate_act
-from .database import create_db, initialize, database_health, resolve_parameters, current_career, ParameterSet, CareerDataSet
+from .database import create_db, initialize, database_health, resolve_parameters, ParameterCatalog, ParameterSet, CareerDataSet
 from .schemas import Scenario, CompareRequest, RetroRequest, CareerRequest, CareerActRequest, Parameters, CareerData
 from .schemas import RRARequest, MultipleEmploymentsRequest
 from .special_payroll import calculate_rra, consolidate_employments
@@ -38,6 +39,7 @@ def create_app(database_url=None):
 
     app = FastAPI(title='Calculadora EPPGG · Minas Gerais', version='0.1.0', lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.sessions = sessions
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=4)
     app.mount('/static', StaticFiles(directory=ROOT / 'static'), name='static')
     templates = Jinja2Templates(directory=ROOT / 'templates')
 
@@ -65,9 +67,12 @@ def create_app(database_url=None):
     async def calculation_error(request, exc):
         return JSONResponse({'detail': str(exc)}, status_code=422)
 
-    def run(s):
+    def parameters_for(s):
         with sessions() as session:
-            return calculate(s, resolve_parameters(session, s.competence, s.mode))
+            return resolve_parameters(session, s.competence, s.mode)
+
+    def run(s):
+        return calculate(s, parameters_for(s))
 
     @app.get('/', response_class=HTMLResponse)
     def home(request: Request):
@@ -88,15 +93,17 @@ def create_app(database_url=None):
             s = Scenario(competence=competence, mode=mode)
         except ValueError:
             raise HTTPException(422, 'Competência ou modo inválido.')
-        with sessions() as session:
-            return encoded(resolve_parameters(session, s.competence, s.mode).model_dump())
+        return JSONResponse(parameters_for(s).model_dump(mode='json'))
 
     @app.get('/api/sources')
-    def sources():
+    def sources(catalog_only: bool = False):
+        catalog = json.loads((ROOT.parent / 'data/public-sources.json').read_text())
+        if catalog_only:
+            return {'catalog': catalog}
         with sessions() as session:
             versions = [{k: r.payload.get(k) for k in ('version', 'status', 'valid_from', 'valid_until', 'source', 'verified_at', 'notes','evidence','pension_revaluation','pending','supersedes')}
                         for r in [*session.scalars(select(ParameterSet)),*session.scalars(select(CareerDataSet))]]
-        return {'catalog': json.loads((ROOT.parent / 'data/public-sources.json').read_text()), 'versions': versions, 'attachments': json.loads((ROOT.parent / 'data/legal-sources.json').read_text()),
+        return {'catalog': catalog, 'versions': versions, 'attachments': json.loads((ROOT.parent / 'data/legal-sources.json').read_text()),
                 'pending': ['Confronto das faixas RPPS reconstruídas com tabela estadual/contracheque',
                             'Regimes externos ao RPPS estadual, aposentados e isenções não cadastradas',
                             'Conferência dos atos de acumulação e documentos do pagamento RRA'],
@@ -114,14 +121,15 @@ def create_app(database_url=None):
         from datetime import date
         day=date.fromisoformat(s.competence+'-01')
         with sessions() as session:
-            catalogs=current_career(session,day)
+            catalog = ParameterCatalog(session)
+            catalogs = catalog.current_career(day)
             if len(catalogs)!=1:
                 raise CalculationError('Nenhum catálogo remuneratório real único para a competência.')
-            result=catalogs[0].model_dump()
-            payroll=resolve_parameters(session,s.competence,'real')
+            result = catalogs[0].model_dump(mode='json')
+            payroll = catalog.resolve(s.competence, 'real')
             result['payroll_available']=isinstance(payroll,Parameters)
             result['payroll_version']=payroll.version if result['payroll_available'] else None
-            return encoded(result)
+            return JSONResponse(result)
 
     @app.get('/api/historical-reference')
     def historical_reference():
@@ -129,13 +137,16 @@ def create_app(database_url=None):
 
     @app.post('/api/calculate')
     def calc(s: Scenario):
-        return encoded(run(s))
+        return JSONResponse(encoded(run(s)))
 
     @app.post('/api/compare')
     def compare(body: CompareRequest):
         if len({s.competence for s in body.scenarios}) != 1 or len({s.mode for s in body.scenarios}) != 1:
             raise CalculationError('Compare cenários da mesma competência e modo.')
-        results = [run(s) for s in body.scenarios]
+        return compare_scenarios(body.scenarios, parameters_for(body.scenarios[0]))
+
+    def compare_scenarios(scenarios, parameters):
+        results = [calculate(s, parameters) for s in scenarios]
         first = results[0]['monthly']['net']
         first_annual = results[0]['annual']['net'] if results[0]['annual'] else None
         for r in results:
@@ -147,9 +158,9 @@ def create_app(database_url=None):
                                'gross':gross_delta,'gross_percent':money(gross_delta/abs(results[0]['monthly']['gross'])*100) if results[0]['monthly']['gross'] else None}
         all_monthly=all(r['monthly']['net'] is not None for r in results)
         all_annual = all(r['annual'] and r['annual']['net'] is not None for r in results)
-        return encoded({'results': results, 'best_monthly': max(range(len(results)), key=lambda i: results[i]['monthly']['net']) if all_monthly else None,
+        return JSONResponse(encoded({'results': results, 'best_monthly': max(range(len(results)), key=lambda i: results[i]['monthly']['net']) if all_monthly else None,
                         'best_annual': max(range(len(results)), key=lambda i: results[i]['annual']['net']) if all_annual else None,
-                        'best_gross':max(range(len(results)),key=lambda i:results[i]['monthly']['gross'])})
+                        'best_gross':max(range(len(results)),key=lambda i:results[i]['monthly']['gross'])}))
 
     @app.post('/api/commission-options')
     def commission_options(s: Scenario):
@@ -166,7 +177,7 @@ def create_app(database_url=None):
         for option in ('a', 'b'):
             if getattr(commission, 'allow_' + option):
                 variants.append(s.model_copy(update={'name': 'Opção ' + option.upper(), 'remuneration_option': option}))
-        return compare(CompareRequest(scenarios=variants))
+        return compare_scenarios(variants, p)
 
     @app.post('/api/career')
     def career(r: CareerRequest):
@@ -181,19 +192,29 @@ def create_app(database_url=None):
         return encoded(simulate_act(r, p))
 
     @app.post('/api/retroactive')
-    def retroactive(r: RetroRequest):
+    def retroactive(r: RetroRequest, summary: bool = False):
+        with sessions() as session:
+            catalog = ParameterCatalog(session)
+            parameters = []
+            for before, after in r.entries:
+                if before.competence != after.competence or before.mode != after.mode:
+                    raise CalculationError('Cada par deve ter a mesma competência e modo.')
+                parameters.append(catalog.resolve(before.competence, before.mode))
         rows = []
-        for before, after in r.entries:
-            if before.competence != after.competence or before.mode != after.mode:
-                raise CalculationError('Cada par deve ter a mesma competência e modo.')
-            a, b = run(before), run(after)
+        for (before, after), p in zip(r.entries, parameters):
+            if summary:
+                before = before.model_copy(update={'project_annual': False})
+                after = after.model_copy(update={'project_annual': False})
+            a, b = calculate(before, p), calculate(after, p)
             net_difference=money(b['monthly']['net']-a['monthly']['net']) if a['monthly']['net'] is not None and b['monthly']['net'] is not None else None
-            rows.append({'competence': before.competence, 'before': a, 'after': b,
+            rows.append({'competence': before.competence,
                          'gross_difference': money(b['monthly']['gross'] - a['monthly']['gross']),
                          'net_difference': net_difference})
-        return encoded({'entries': rows, 'total_net_difference': money(sum((x['net_difference'] for x in rows), Decimal('0'))) if all(x['net_difference'] is not None for x in rows) else None,
+            if not summary:
+                rows[-1].update(before=a, after=b)
+        return JSONResponse(encoded({'entries': rows, 'total_net_difference': money(sum((x['net_difference'] for x in rows), Decimal('0'))) if all(x['net_difference'] is not None for x in rows) else None,
                         'total_gross_difference':money(sum((x['gross_difference'] for x in rows),Decimal('0'))),
-                        'warning': 'Diferenças estimadas nas competências de origem. Não calcula IR de RRA, juros, atualização ou líquido da folha de pagamento retroativo.'})
+                        'warning': 'Diferenças estimadas nas competências de origem. Não calcula IR de RRA, juros, atualização ou líquido da folha de pagamento retroativo.'}))
 
     @app.post('/api/rra')
     def rra(r: RRARequest):
