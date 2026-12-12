@@ -37,6 +37,7 @@ let params = null,
   toastTimer,
   editingIndex = null;
 let calculationController = null;
+let parameterController = null;
 let calculationBusy = false,
   previousEvaluation = 'no_institutional',
   manualGrades = { adi: '95', ai: '' };
@@ -130,7 +131,54 @@ function toast(message) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => $('#toast').classList.add('hidden'), 4200);
 }
-async function api(path, body, signal) {
+// Só mostre operações da aba atual, mesmo quando o botão estiver fora da tela.
+function updateActivity() {
+  const message = $('.view.active [data-loading]')?.dataset.loading || '';
+  const status = $('#activity');
+  if (status.textContent !== message) status.textContent = message;
+}
+function setActivity(element, message) {
+  if (message) {
+    element.dataset.loading = message;
+    element.setAttribute('aria-busy', 'true');
+  } else {
+    delete element.dataset.loading;
+    element.removeAttribute('aria-busy');
+  }
+  updateActivity();
+}
+async function withActivity(button, message, action) {
+  if (button.dataset.loading) return;
+  setActivity(button, message);
+  button.disabled = true;
+  try {
+    await action();
+  } finally {
+    setActivity(button, '');
+    updateActions();
+    updateSecondaryControls();
+  }
+}
+function onAction(selector, message, action) {
+  const button = $(selector);
+  button.addEventListener('click', () => withActivity(button, message, action));
+}
+
+async function api(path, body, controller = new AbortController()) {
+  const timeout = setTimeout(() => controller.abort(), path === '/api/calculate' ? 15000 : 30000);
+  try {
+    return await requestData(path, body, controller.signal);
+  } catch (error) {
+    if (controller.signal.aborted)
+      throw new Error('A operação demorou demais. Tente novamente.');
+    if (error instanceof TypeError)
+      throw new Error('Não foi possível conectar ao serviço. Confira a conexão e tente novamente.');
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+async function requestData(path, body, signal) {
   const response = await fetch(
     path,
     body === undefined
@@ -185,15 +233,17 @@ async function api(path, body, signal) {
       detail = 'Não há valores disponíveis para a competência selecionada.';
     throw new Error(typeof detail === 'string' ? detail : 'Não foi possível concluir a operação.');
   }
-  return response.json();
+  return path.startsWith('/api/export/') ? response.blob() : response.json();
 }
 function showTab(id) {
+  $('#toast').classList.add('hidden');
   $$('.view').forEach((v) => v.classList.toggle('active', v.id === id));
   $$('.tab').forEach((t) => {
     t.classList.toggle('active', t.dataset.tab === id);
     if (t.dataset.tab === id) t.setAttribute('aria-current', 'page');
     else t.removeAttribute('aria-current');
   });
+  updateActivity();
   history.replaceState(null, '', id === 'calculator' ? location.pathname : '#' + id);
   document.dispatchEvent(new CustomEvent('tab:shown', { detail: id }));
   updateNetBar();
@@ -283,13 +333,18 @@ function updateGrades(levelId, gradeId) {
     grade.value,
   );
 }
-async function loadParameters() {
+async function loadParameters(savedScenario = null) {
   clearTimeout(timer);
   calculationController?.abort();
+  parameterController?.abort();
+  parameterController = new AbortController();
   const request = ++generation;
   params = null;
   lastResult = null;
   calculationBusy = false;
+  updateNetBar();
+  setActivity($('#result'), 'Consultando valores da carreira…');
+  $('#calculation-error').classList.add('hidden');
   updateControls();
   $$('[data-family]').forEach((select) => (select.disabled = true));
   field('remuneration_option').disabled = true;
@@ -299,6 +354,8 @@ async function loadParameters() {
   try {
     const data = await api(
       `/api/parameters?competence=${encodeURIComponent(field('competence').value)}&mode=${encodeURIComponent(field('mode').value)}`,
+      undefined,
+      parameterController,
     );
     if (request !== generation) return;
     params = data;
@@ -314,6 +371,7 @@ async function loadParameters() {
         ...rows.map((item) => new Option(`${item.code} · ${currency(item.amount)}`, item.code)),
       );
     }
+    if (savedScenario) restorePosition(savedScenario);
     if (!data.commissions.some((item) => item.code === field('commission').value)) {
       field('commission').value = '';
       field('remuneration_option').value = 'none';
@@ -324,10 +382,11 @@ async function loadParameters() {
     $('#version-label').textContent =
       `Valores aplicáveis de ${dateLabel(data.valid_from)} a ${dateLabel(data.valid_until)}`;
 
-    $('#calculation-error').classList.add('hidden');
+    setActivity($('#result'), '');
     await calculate();
   } catch (error) {
     if (request !== generation) return;
+    setActivity($('#result'), '');
     $('#version-label').textContent = 'Nenhuma tabela disponível';
     $('#level').replaceChildren();
     $('#grade').replaceChildren();
@@ -410,6 +469,7 @@ function rubricRow(
 $('#add-rubric').addEventListener('click', () => {
   if ($$('.rubric').length >= 50) return toast('Limite de 50 rubricas.');
   rubricRow();
+  schedule();
 });
 function scenario() {
   const s = {};
@@ -497,31 +557,42 @@ function scenario() {
   }));
   return s;
 }
-function schedule() {
-  calculationController?.abort();
-  if (params) {
-    generation++;
-    calculationBusy = false;
-  }
-  lastResult = null;
-  updateControls();
+function schedule(delay = 200) {
   clearTimeout(timer);
+  calculationController?.abort();
+  lastResult = null;
+  updateNetBar();
+  updateControls();
+  if (!params) return;
+  generation++;
+  calculationBusy = false;
+  $('#calculation-error').classList.add('hidden');
   if (!form.checkValidity()) {
+    setActivity($('#result'), '');
     $('#result').innerHTML =
       '<div class="empty panel">Preencha os campos indicados para atualizar a simulação.</div>';
     announceScenario();
     return;
   }
-  timer = setTimeout(() => {
-    if (params) calculate();
-  }, 400);
+  setActivity($('#result'), 'Calculando salário…');
+  timer = setTimeout(calculate, delay);
 }
 form.addEventListener('input', (event) => {
+  // O nome não afeta a folha. Preserve a cópia já salva ao renomear a simulação.
+  if (event.target === field('name') && lastResult && !calculationBusy) {
+    const name = event.target.value.trim();
+    if (name && event.target.checkValidity()) {
+      lastResult = { ...lastResult, scenario: { ...lastResult.scenario, name } };
+      $('#result [data-scenario-name]').textContent = name;
+      announceScenario();
+      return;
+    }
+  }
   if (
     !event.target.dataset.family &&
     !['competence', 'mode', 'level', 'grade'].includes(event.target.name)
   )
-    schedule();
+    schedule(event.target.matches('select, [type=checkbox]') ? 0 : 200);
 });
 form.addEventListener('change', (event) => {
   const family = event.target.dataset.family;
@@ -536,12 +607,11 @@ form.addEventListener('change', (event) => {
     } else field('function').value = event.target.value;
     updateCommissionChoices();
   }
-  if (event.target.name === 'remuneration_option') updateCommissionChoices();
   if (['competence', 'mode'].includes(event.target.name)) loadParameters();
   else if (event.target.name === 'level') {
     updateGrades('#level', '#grade');
-    schedule();
-  } else schedule();
+    schedule(0);
+  } else schedule(0);
 });
 form.addEventListener('submit', (event) => {
   event.preventDefault();
@@ -560,17 +630,21 @@ function showCalculationError(error) {
   lastResult = null;
 }
 async function calculate() {
-  if (!params || !form.checkValidity()) return;
+  if (!params) return;
+  if (!form.checkValidity()) return schedule();
   clearTimeout(timer);
   calculationController?.abort();
   const controller = new AbortController();
   calculationController = controller;
-  const timeout = setTimeout(() => controller.abort(), 15000);
+  setActivity($('#result'), 'Calculando salário…');
   const request = ++generation;
   calculationBusy = true;
+  lastResult = null;
+  updateNetBar();
+  $('#calculation-error').classList.add('hidden');
   updateActions();
   try {
-    const result = await api('/api/calculate', scenario(), controller.signal);
+    const result = await api('/api/calculate', scenario(), controller);
     if (request !== generation) return;
     lastResult = result;
     $('#calculation-error').classList.add('hidden');
@@ -581,8 +655,8 @@ async function calculate() {
         ? new Error('O cálculo demorou demais. Altere um campo para tentar novamente.')
         : error);
   } finally {
-    clearTimeout(timeout);
     if (request === generation) {
+      setActivity($('#result'), '');
       calculationBusy = false;
       updateActions();
       announceScenario();
@@ -641,25 +715,25 @@ function renderResult(r) {
   const annual = r.annual;
   $('#result').innerHTML =
     `<div class="summary-grid"><div class="stat"><span class="stat-label"><i class="dot"></i> Remuneração bruta</span><span class="stat-value">${currency(m.gross)}</span><span class="stat-sub">Proventos da competência</span></div><div class="stat"><span class="stat-label"><i class="dot gold"></i> Descontos totais</span><span class="stat-value">${currency(m.deductions)}</span><span class="stat-sub">Contribuições e deduções</span></div><div class="stat net"><span class="stat-label">Seu líquido mensal</span><span class="stat-value">${currency(m.net)}</span><span class="stat-sub">Estimativa ${r.parameters.status === 'demo' ? 'demonstrativa' : 'da competência'}</span></div></div>
-+  <div class="panel"><div class="result-title"><div><h2>Seu demonstrativo</h2><p>${escape(r.scenario.name)} · ${escape(r.scenario.competence)} · Nível ${escape(r.scenario.level)}, grau ${escape(r.scenario.grade)}</p></div><span class="pill ${r.parameters.status === 'verified' ? 'verified' : ''}">ESTIMATIVA</span></div><div class="table-scroll"><table><thead><tr><th>RUBRICA / FUNDAMENTO</th><th>VALOR MENSAL</th></tr></thead><tbody>${rows}${deductions}<tr class="total-row"><td>Líquido estimado</td><td class="amount">${currency(m.net)}</td></tr></tbody></table></div><div class="export-bar"><span>Guarde seu demonstrativo e os dados da simulação.</span><div class="actions"><button class="secondary export" data-format="csv">↓ Baixar planilha</button><button class="secondary export" data-format="json">↓ Guardar simulação</button></div></div></div>
++  <div class="panel"><div class="result-title"><div><h2>Seu demonstrativo</h2><p><span data-scenario-name>${escape(r.scenario.name)}</span> · ${escape(r.scenario.competence)} · Nível ${escape(r.scenario.level)}, grau ${escape(r.scenario.grade)}</p></div><span class="pill ${r.parameters.status === 'verified' ? 'verified' : ''}">ESTIMATIVA</span></div><div class="table-scroll"><table><thead><tr><th>RUBRICA / FUNDAMENTO</th><th>VALOR MENSAL</th></tr></thead><tbody>${rows}${deductions}<tr class="total-row"><td>Líquido estimado</td><td class="amount">${currency(m.net)}</td></tr></tbody></table></div><div class="export-bar"><span>Guarde seu demonstrativo e os dados da simulação.</span><div class="actions"><button class="secondary export" data-format="csv">↓ Baixar planilha</button><button class="secondary export" data-format="json">↓ Guardar simulação</button></div></div></div>
 +  <div class="subgrid"><div class="panel"><div class="small-title">DESEMPENHO & PRODUTIVIDADE</div><h2>Sua GDPI em detalhe</h2><div class="big-inline">${currency(g.actual)}</div>${metric('Fator de avaliação', number(Number(g.evaluation) * 100) + '%')}${metric('Teto com notas de 100%', currency(g.ceiling))}${metric('Pontos × fator × vencimento de referência', `${number(g.effective_points ?? g.points)} × ${g.factor} × ${currency(g.reference_salary)}`)}<p class="field-help">Pontos variáveis × fator legal × vencimento de referência × avaliação × proporção do mês.</p>${!g.eligible ? '<div class="callout">GDPI zerada: elegibilidade ou nota mínima individual não atendida.</div>' : ''}</div><div class="panel"><div class="small-title">OLHANDO PARA O ANO</div><h2>Além do salário mensal</h2>${annual ? `<div class="big-inline">${currency(annual.net)}</div><p class="field-help">Estimativa anual com remuneração constante</p>${metric('13º líquido (folha separada)', currency(annual.thirteenth.net))}${metric('Férias + terço · líquido da folha', currency(annual.vacation.net))}${metric('Diferença líquida da folha de férias', currency(annual.vacation_increment_net))}<p class="field-help">11 remunerações mensais, uma folha de férias com terço e o 13º integral. Coparticipação descontada uma única vez no ano.</p>` : '<p>Projeção anual desativada neste cenário.</p>'}</div></div>
 +  <div class="panel breakdown"><h2>Por dentro dos descontos</h2><details><summary>Previdência · base ${currency(m.pension.base)}</summary>${metric('Remuneração contributiva antes do teto', currency(m.bases.pension))}${Number(m.pension.effective_reference_addition) ? metric('Base do efetivo mantida sem pagamento', currency(m.pension.effective_reference_addition)) : ''}${m.pension.bands.map((b) => metric(`${currency(b.from)} a ${b.until == null ? 'sem limite' : currency(b.until)} · ${number(Number(b.rate) * 100)}%`, `${currency(b.base)} × ${number(Number(b.rate) * 100)}%`)).join('')}${metric('Contribuição após soma das faixas', currency(m.pension.amount))}${r.pension_revaluation?.length ? `<p class="field-help">Limites recompostos anualmente conforme LC 64/2002, art.28, §5º; a atualização de cada ano aparece abaixo.</p>${r.pension_revaluation.map((y) => metric(String(y.year) + ' · reajuste ' + number(Number(y.index) * 100) + '%', y.upper_limits.map(currency).join(' / '))).join('')}` : ''}</details><details><summary>Imposto de renda · ${t.method === 'legal' ? 'deduções legais' : 'desconto simplificado'} mais vantajoso</summary>${metric('Rendimento tributável (referência da redução)', currency(t.income))}${metric('Deduções legais', currency(t.legal_deductions))}${metric('Simplificado disponível', currency(t.simplified_deduction))}${metric('Dedução escolhida', currency(t.deduction))}${metric('Base após deduções', currency(t.base))}${metric('Alíquota / parcela a deduzir', `${number(Number(t.rate) * 100)}% / ${currency(t.bracket_deduction)}`)}${metric('IR pela tabela', currency(t.before_reduction))}${metric('Redução legal', currency(t.reduction))}${t.waiver_applied ? metric('Dispensa de retenção até R$10', currency(t.waiver_amount)) : ''}${metric('IRRF', currency(t.amount))}<div class="callout">A redução considera o rendimento tributável antes das deduções. IPSEMG Saúde não reduz a base mensal do IR.</div></details><details><summary>IPSEMG · base ${currency(m.bases.health)}</summary>${m.health.beneficiaries.map((b) => metric(b.name, currency(b.amount))).join('')}${!m.health.beneficiaries.length ? '<p class="field-help">Sem desconto de assistência nesta folha.</p>' : ''}</details>${annual ? `<details><summary>Memória das folhas de férias e 13º</summary>${['vacation', 'thirteenth'].map((k) => `<h3>${k === 'vacation' ? 'Férias com terço' : '13º separado'}</h3>${metric('Bruto', currency(annual[k].gross))}${metric('RPPS', currency(annual[k].pension.amount))}${metric('IPSEMG', currency(annual[k].health.amount))}${metric('IRRF desta folha', currency(annual[k].income_tax.amount))}${metric('Demais descontos', currency(Number(annual[k].deductions) - Number(annual[k].pension.amount) - Number(annual[k].health.amount) - Number(annual[k].income_tax.amount)))}${metric('Líquido', currency(annual[k].net))}`).join('')}<p class="field-help">Confira os valores considerados em cada folha antes de planejar suas despesas.</p></details>` : ''}<details><summary>Condições da estimativa</summary>${metric('Vigência', `${dateLabel(r.parameters.valid_from)} a ${dateLabel(r.parameters.valid_until)}`)}<p class="field-help">Os valores são arredondados para centavos por parcela e desconto. A contribuição previdenciária é arredondada após a soma das faixas.</p><ul class="warning-list">${calculationNotes(
       r,
     )
       .map((w) => `<li>${escape(w)}</li>`)
       .join('')}</ul></details></div>`.replace(/^\+/gm, '');
-  $$('.export').forEach((b) => b.addEventListener('click', () => exportResult(b.dataset.format)));
 }
+$('#result').addEventListener('click', (event) => {
+  const button = event.target.closest('.export');
+  if (button) withActivity(button, 'Preparando arquivo…', () => exportResult(button.dataset.format));
+});
 async function exportResult(kind) {
   if (!lastResult) return toast('Calcule um cenário válido antes de exportar.');
   try {
-    const response = await fetch('/api/export/' + kind, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(lastResult.scenario),
-    });
-    if (!response.ok) throw new Error('Não foi possível exportar. Recalcule e tente novamente.');
-    download(await response.blob(), 'eppgg-memoria.' + kind);
+    const file = kind === 'json'
+      ? new Blob([JSON.stringify(lastResult, null, 2)], { type: 'application/json' })
+      : await api('/api/export/' + kind, lastResult.scenario);
+    download(file, 'eppgg-memoria.' + kind);
   } catch (error) {
     toast(error.message);
   }
@@ -672,32 +746,35 @@ function download(blob, name) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
-function persist() {
+function persist(next) {
   try {
-    localStorage.setItem('eppgg.scenarios.v1', JSON.stringify(saved));
+    localStorage.setItem('eppgg.scenarios.v1', JSON.stringify(next));
   } catch {
     toast(
       'O navegador não permitiu gravar cenários. Guarde a simulação em arquivo para recuperá-la depois.',
     );
+    return false;
   }
+  saved = next;
+  $('#comparison-result').replaceChildren();
+  $('#retro-result').replaceChildren();
   renderSaved();
+  return true;
 }
-$('#save').addEventListener('click', async () => {
+function finishEditing() {
+  editingIndex = null;
+  $('#save').textContent = '＋ Salvar cenário';
+  updateActions();
+}
+$('#save').addEventListener('click', () => {
+  if (!lastResult || calculationBusy || !form.checkValidity()) return;
   if (saved.length >= 3 && editingIndex === null)
     return toast('Você já tem três cenários. Exclua um para salvar outro.');
-  try {
-    const s = scenario();
-    await api('/api/calculate', s);
-    if (editingIndex === null) saved.push(s);
-    else saved[editingIndex] = s;
-    editingIndex = null;
-    $('#save').textContent = '＋ Salvar cenário';
-    persist();
-    $('#comparison-result').replaceChildren();
-    toast('Cenário salvo neste navegador.');
-  } catch (error) {
-    toast(error.message);
-  }
+  const next = [...saved];
+  next[editingIndex ?? saved.length] = lastResult.scenario;
+  if (!persist(next)) return;
+  finishEditing();
+  toast('Cenário salvo neste navegador.');
 });
 function renderSaved() {
   renderEmploymentChoices();
@@ -730,21 +807,15 @@ function renderSaved() {
   $('#save-current')?.addEventListener('click', () => $('#save').click());
   $$('.delete-scenario').forEach((b) =>
     b.addEventListener('click', () => {
-      saved.splice(Number(b.dataset.index), 1);
-      editingIndex = null;
-      $('#save').textContent = '＋ Salvar cenário';
-      persist();
-      $('#comparison-result').replaceChildren();
+      const remaining = saved.filter((_, i) => i !== Number(b.dataset.index));
+      if (persist(remaining)) finishEditing();
     }),
   );
   $$('.duplicate-scenario').forEach((b) =>
     b.addEventListener('click', () => {
       if (saved.length >= 3) return toast('O comparador admite até três cenários.');
-      saved.push({
-        ...structuredClone(saved[Number(b.dataset.index)]),
-        name: (saved[Number(b.dataset.index)].name + ' · cópia').slice(0, 80),
-      });
-      persist();
+      const original = saved[Number(b.dataset.index)];
+      persist([...saved, { ...original, name: (original.name + ' · cópia').slice(0, 80) }]);
     }),
   );
   $$('.load-scenario').forEach((b) =>
@@ -757,6 +828,8 @@ function renderSaved() {
   updateActions();
 }
 async function loadScenario(s) {
+  const sameTable =
+    params && field('competence').value === s.competence && field('mode').value === s.mode;
   clearTimeout(timer);
   // Arquivos anteriores aos adicionais pessoais não podem herdar o vínculo aberto.
   for (const [key, value] of Object.entries({
@@ -789,19 +862,20 @@ async function loadScenario(s) {
   (s.rubrics || []).forEach(rubricRow);
   updateEvaluationFields(true);
   showTab('calculator');
-  await loadParameters();
-  if (params) {
-    field('level').value = s.level;
-    updateGrades('#level', '#grade');
-    field('grade').value = s.grade;
-    field('commission').value = s.commission || '';
-    field('function').value = s.function || '';
-    field('remuneration_option').value = s.remuneration_option || 'none';
-    field('commission_pension').checked = Boolean(s.commission_pension);
-    field('function_pension').checked = Boolean(s.function_pension);
-    updateControls();
-    await calculate();
-  }
+  if (!sameTable) return loadParameters(s);
+  restorePosition(s);
+  updateControls();
+  await calculate();
+}
+function restorePosition(s) {
+  field('level').value = s.level;
+  updateGrades('#level', '#grade');
+  field('grade').value = s.grade;
+  field('commission').value = s.commission || '';
+  field('function').value = s.function || '';
+  field('remuneration_option').value = s.remuneration_option || 'none';
+  field('commission_pension').checked = Boolean(s.commission_pension);
+  field('function_pension').checked = Boolean(s.function_pension);
 }
 function comparisonMarkup(r) {
   const metrics = [
@@ -827,19 +901,23 @@ function comparisonMarkup(r) {
   ];
   return `<div class="panel comparison-table"><div class="table-scroll"><table><thead><tr><th>INDICADOR</th>${r.results.map((x, i) => `<th>${escape(x.scenario.name)}${r.best_monthly === null && i === r.best_gross ? '<br><span>Maior bruto · líquido não apurado</span>' : ''}${i === r.best_monthly ? '<br><span class="best">↑ Maior líquido mensal</span>' : ''}${i === r.best_annual ? '<br><span class="best">↑ Maior líquido anual</span>' : ''}</th>`).join('')}</tr></thead><tbody>${metrics.map(([label, get]) => `<tr><td>${label}</td>${r.results.map((x) => `<td>${get(x)}</td>`).join('')}</tr>`).join('')}</tbody></table></div><p class="field-help">Mesma competência; projeção anual com remuneração constante. Empates indicam a primeira opção. ${r.results.some((x) => x.parameters.status === 'demo') ? 'Resultados com dados fictícios.' : ''}</p></div>`;
 }
-$('#run-compare').addEventListener('click', async () => {
+onAction('#run-compare', 'Comparando cenários…', async () => {
+  const scenarios = saved;
+  $('#comparison-result').replaceChildren();
   try {
-    $('#comparison-result').innerHTML = comparisonMarkup(
-      await api('/api/compare', { scenarios: saved }),
-    );
+    const result = await api('/api/compare', { scenarios });
+    if (scenarios === saved) $('#comparison-result').innerHTML = comparisonMarkup(result);
   } catch (error) {
+    if (scenarios !== saved) return;
     $('#comparison-result').innerHTML =
       `<div class="error" role="alert">${escape(error.message)}</div>`;
   }
 });
-$('#compare-options').addEventListener('click', async () => {
+onAction('#compare-options', 'Comparando opções de remuneração…', async () => {
   try {
-    const result = await api('/api/commission-options', scenario());
+    const base = lastResult;
+    const result = await api('/api/commission-options', base.scenario);
+    if (base !== lastResult || !$('#calculator').classList.contains('active')) return;
     showTab('compare');
     $('#comparison-result').innerHTML = comparisonMarkup(result);
   } catch (error) {
@@ -850,6 +928,10 @@ $('#import-scenario').addEventListener('click', () => $('#import-file').click())
 $('#import-file').addEventListener('change', async (event) => {
   const file = event.target.files[0];
   if (!file) return;
+  event.target.value = '';
+  await withActivity($('#import-scenario'), 'Validando cenário…', () => importScenario(file));
+});
+async function importScenario(file) {
   try {
     if (file.size > 1024 * 1024) throw new Error('Arquivo excede 1 MB.');
     let data;
@@ -865,14 +947,12 @@ $('#import-file').addEventListener('change', async (event) => {
       throw new Error('Este arquivo não utiliza a tabela da carreira. Crie uma nova simulação.');
     if (saved.length >= 3) throw new Error('Exclua um cenário antes de importar.');
     const valid = await api('/api/calculate', s);
-    saved.push(valid.scenario);
-    persist();
-    toast('Cenário validado e importado.');
+    if (saved.length >= 3) throw new Error('Exclua um cenário antes de importar.');
+    if (persist([...saved, valid.scenario])) toast('Cenário validado e importado.');
   } catch (error) {
     toast(error.message);
   }
-  event.target.value = '';
-});
+}
 $('#reset').addEventListener('click', () => {
   clearTimeout(timer);
   editingIndex = null;
@@ -887,14 +967,16 @@ $('#reset').addEventListener('click', () => {
   updateEvaluationFields(true);
   loadParameters();
 });
-$('#project-career').addEventListener('click', async () => {
+onAction('#project-career', 'Calculando evolução de carreira…', async () => {
   try {
+    const base = lastResult;
     const r = await api('/api/career', {
-      scenario: scenario(),
+      scenario: base.scenario,
       future_level: $('#future-level').value,
       future_grade: $('#future-grade').value,
       years: Number($('#future-years').value),
     });
+    if (base !== lastResult) return;
     const max = Math.max(1, ...r.series.map((x) => Math.abs(Number(x.accumulated_difference))));
     $('#career-result').innerHTML =
       `<div class="panel"><h2>Sua perspectiva de evolução</h2>${metric('Diferença bruta mensal', currency(r.gross_monthly_difference))}${metric('Diferença bruta anual', currency(r.gross_annual_difference))}${metric('Diferença líquida mensal', currency(r.monthly_difference))}${metric('Diferença anual estática', currency(r.annual_difference))}${
@@ -926,7 +1008,7 @@ document.addEventListener('tab:shown', (event) => {
   updateActions();
   if (!$('#project-career').disabled) $('#project-career').click();
 });
-$('#calculate-retro').addEventListener('click', async () => {
+onAction('#calculate-retro', 'Calculando retroativos…', async () => {
   try {
     const before = saved[Number($('#retro-before').value)],
       after = saved[Number($('#retro-after').value)];
@@ -950,7 +1032,9 @@ $('#calculate-retro').addEventListener('click', async () => {
         year++;
       }
     }
-    const r = await api('/api/retroactive', { entries });
+    const scenarios = saved;
+    const r = await api('/api/retroactive?summary=true', { entries });
+    if (scenarios !== saved) return;
     $('#retro-result').innerHTML =
       `<div class="callout">${r.entries.map((e) => metric(e.competence, currency(e.net_difference ?? e.gross_difference))).join('')}${metric('Total das diferenças brutas', currency(r.total_gross_difference))}${metric('Total das diferenças líquidas', currency(r.total_net_difference))}<p>Diferenças estimadas por competência, sem juros ou correção monetária. O imposto sobre o pagamento acumulado pode ser diferente, conforme a forma e a data do recebimento.</p></div>`;
   } catch (error) {
@@ -1025,8 +1109,13 @@ const searchText = (value) =>
     .toLowerCase();
 async function loadSources() {
   const target = $('#sources-content');
+  if (target.dataset.loading || $('.real-catalog', target)) return;
+  setActivity(target, 'Carregando legislação e fontes…');
   try {
-    const { catalog } = await api('/api/sources');
+    const [{ catalog }, career] = await Promise.all([
+      api('/api/sources?catalog_only=true'),
+      api('/api/career-data'),
+    ]);
     target.innerHTML = `<div class="panel source-intro"><h2>${escape(catalog.title)}</h2><p>${escape(catalog.description)}</p><label>Buscar norma ou assunto<input id="source-search" type="search" placeholder="Ex.: GDPI, IPSEMG, férias, 18.974" autocomplete="off"></label><p class="field-help">As alterações de uma norma devem ser lidas em conjunto com o texto consolidado. Regras de aposentadoria e concessão de direitos exigem análise do vínculo.</p></div><div id="source-groups" class="sources-grid"></div><div class="panel"><h2>Como interpretar a estimativa</h2><p>Os valores consideram os dados informados para a competência escolhida. A projeção anual mantém a remuneração constante e pressupõe direito integral a férias e 13º.</p><p>O enquadramento previdenciário, as avaliações de desempenho, os dependentes e as opções contributivas devem corresponder à situação funcional do servidor. A simulação não concede direitos nem substitui o contracheque.</p><p>Suas simulações são guardadas neste navegador. Você pode salvá-las em arquivo e recuperá-las depois.</p></div>`;
     const render = () => {
       const query = searchText($('#source-search').value.trim());
@@ -1049,9 +1138,11 @@ async function loadSources() {
     };
     $('#source-search').addEventListener('input', render);
     render();
-    await loadRealCatalog();
+    renderRealCatalog(career);
   } catch (error) {
-    target.innerHTML = `<div class="error">${escape(error.message)}</div>`;
+    target.innerHTML = `<div class="error" role="alert">${escape(error.message)}</div>`;
+  } finally {
+    setActivity(target, '');
   }
 }
 
@@ -1084,8 +1175,9 @@ function specialWarnings(r) {
 function memoryButton(id) {
   return `<button class="secondary" id="${id}">↓ Baixar memória de cálculo</button>`;
 }
-$('#consolidate-employments').addEventListener('click', async () => {
+onAction('#consolidate-employments', 'Consolidando vínculos…', async () => {
   const target = $('#employment-result');
+  const scenarios = saved;
   try {
     const employments = $$('.employment-choice')
       .filter((row) => $('.include-employment', row).checked)
@@ -1100,12 +1192,13 @@ $('#consolidate-employments').addEventListener('click', async () => {
       if ($('#reported-ipsemg-base').value) reported.ipsemg_base = $('#reported-ipsemg-base').value;
       employments.push({ payer: $('#reported-payer').value, reported });
     }
-    lastEmployment = await api('/api/multiple-employments', {
+    const r = await api('/api/multiple-employments', {
       employments,
       lawful_accumulation_confirmed: $('#lawful-accumulation').checked,
     });
-    const r = lastEmployment,
-      m = r.monthly;
+    if (scenarios !== saved) return;
+    lastEmployment = r;
+    const m = r.monthly;
     target.innerHTML = `<h3>Líquido conjunto dos vínculos</h3>${metric('Bruto conjunto', currency(m.gross))}${m.employments.map((e) => metric(e.name + ' · RPPS', currency(e.pension.amount))).join('')}${metric('IPSEMG único · maior base ' + currency(m.health.base), currency(m.health.amount))}${m.income_tax_sources.map((t) => metric('IRRF · ' + t.payer, currency(t.income_tax.amount))).join('')}${metric('Descontos totais', currency(m.deductions))}${metric('Líquido mensal conjunto', currency(m.net))}${r.annual ? metric('Líquido anual estimado conjunto', currency(r.annual.net)) : ''}${specialWarnings(r)}${memoryButton('export-employments')}`;
     $('#export-employments').addEventListener('click', () =>
       download(
@@ -1197,6 +1290,7 @@ function updateSecondaryControls() {
       (input) => input.checkValidity() && (input.type === 'number' || input.value.trim()),
     );
   $('#consolidate-employments').disabled =
+    Boolean($('#consolidate-employments').dataset.loading) ||
     !enough ||
     !$('#lawful-accumulation').checked ||
     !validReported ||
@@ -1206,6 +1300,7 @@ function updateSecondaryControls() {
   const start = $('#retro-start').value,
     end = $('#retro-end').value;
   $('#calculate-retro').disabled =
+    Boolean($('#calculate-retro').dataset.loading) ||
     saved.length < 2 ||
     $('#retro-before').value === $('#retro-after').value ||
     !start ||
@@ -1219,9 +1314,12 @@ function updateActions() {
   $('#save').disabled =
     !usable || !lastResult || calculationBusy || (saved.length >= 3 && editingIndex === null);
   $('#compare-options').disabled =
+    Boolean($('#compare-options').dataset.loading) ||
     !usable || !lastResult || calculationBusy || !field('commission').value;
-  $$('#result .export').forEach((button) => (button.disabled = !lastResult || calculationBusy));
+  for (const button of $$('#result .export'))
+    button.disabled = Boolean(button.dataset.loading) || !lastResult || calculationBusy;
   $('#project-career').disabled =
+    Boolean($('#project-career').dataset.loading) ||
     !usable ||
     !lastResult ||
     calculationBusy ||
@@ -1230,8 +1328,10 @@ function updateActions() {
     !$('#future-years').value ||
     !$('#future-years').checkValidity();
   $('#run-compare').disabled =
+    Boolean($('#run-compare').dataset.loading) ||
     saved.length < 2 || saved.some((s) => s.competence !== saved[0].competence);
-  $('#import-scenario').disabled = saved.length >= 3;
+  $('#import-scenario').disabled = Boolean($('#import-scenario').dataset.loading) || saved.length >= 3;
+  if ($('#save-current')) $('#save-current').disabled = $('#save').disabled;
 }
 function updateCostAllowance() {
   const alternatives = ['cost_allowance_goals', 'cost_allowance_monthly', 'cost_allowance_daily'];
@@ -1360,7 +1460,7 @@ function renderRealResult(r) {
     a = r.annual;
   $('#result').innerHTML =
     `<div class="summary-grid"><div class="stat"><span class="stat-label">Remuneração bruta real</span><span class="stat-value">${currency(m.gross)}</span><span class="stat-sub">Valores publicados pela SEPLAG</span></div><div class="stat"><span class="stat-label">GDPI calculada</span><span class="stat-value">${currency(g.actual)}</span><span class="stat-sub">50% dos pontos · avaliações aplicadas</span></div><div class="stat net"><span class="stat-label">Líquido mensal</span><span class="stat-value">A conferir</span><span class="stat-sub">Descontos reais ainda não apurados</span></div></div>
-<div class="panel"><div class="result-title"><div><h2>Remuneração com dados reais</h2><p>${escape(r.scenario.name)} · ${escape(r.scenario.competence)} · Nível ${escape(r.scenario.level)}, grau ${escape(r.scenario.grade)}</p></div><span class="pill verified">FONTES OFICIAIS</span></div><div class="table-scroll"><table><thead><tr><th>PROVENTO / FONTE</th><th>VALOR BRUTO</th></tr></thead><tbody>${m.earnings.map((row) => `<tr><td><span class="rubric-name">${escape(row.name)}</span><span class="source-small">${escape(row.source)}</span></td><td class="amount">${currency(row.amount)}</td></tr>`).join('')}<tr class="total-row"><td>Total bruto estimado</td><td>${currency(m.gross)}</td></tr></tbody></table></div><div class="callout">O bruto usa vencimentos, pontos GDPI e valores de cargos/funções reais. RPPS, IPSEMG, IRRF e demais descontos não foram aplicados neste modo. O total acima não é o valor líquido a receber.</div><div class="export-bar"><span>Vigência da remuneração: ${dateLabel(r.parameters.valid_from)} a ${dateLabel(r.parameters.valid_until)}</span><div class="actions"><button class="secondary export" data-format="csv">↓ Baixar planilha</button><button class="secondary export" data-format="json">↓ Guardar simulação</button></div></div></div>
+<div class="panel"><div class="result-title"><div><h2>Remuneração com dados reais</h2><p><span data-scenario-name>${escape(r.scenario.name)}</span> · ${escape(r.scenario.competence)} · Nível ${escape(r.scenario.level)}, grau ${escape(r.scenario.grade)}</p></div><span class="pill verified">FONTES OFICIAIS</span></div><div class="table-scroll"><table><thead><tr><th>PROVENTO / FONTE</th><th>VALOR BRUTO</th></tr></thead><tbody>${m.earnings.map((row) => `<tr><td><span class="rubric-name">${escape(row.name)}</span><span class="source-small">${escape(row.source)}</span></td><td class="amount">${currency(row.amount)}</td></tr>`).join('')}<tr class="total-row"><td>Total bruto estimado</td><td>${currency(m.gross)}</td></tr></tbody></table></div><div class="callout">O bruto usa vencimentos, pontos GDPI e valores de cargos/funções reais. RPPS, IPSEMG, IRRF e demais descontos não foram aplicados neste modo. O total acima não é o valor líquido a receber.</div><div class="export-bar"><span>Vigência da remuneração: ${dateLabel(r.parameters.valid_from)} a ${dateLabel(r.parameters.valid_until)}</span><div class="actions"><button class="secondary export" data-format="csv">↓ Baixar planilha</button><button class="secondary export" data-format="json">↓ Guardar simulação</button></div></div></div>
 <div class="subgrid"><div class="panel"><h2>GDPI · regra legal aplicada</h2>${metric('Pontuação máxima do Anexo V', number(g.points))}${metric('Quota variável da pontuação', number(Number(g.point_share) * 100) + '%')}${metric('Pontos utilizados na fórmula', number(g.effective_points))}${metric('Fator legal', g.factor)}${metric('VB referência · nível V, grau J', currency(g.reference_salary))}${metric('Resultado da avaliação', number(Number(g.evaluation) * 100) + '%')}${metric('Teto com notas de 100%', currency(g.ceiling))}${metric('GDPI efetiva', currency(g.actual))}<p class="field-help">Pontos variáveis × fator legal × vencimento de referência × avaliação × proporção do mês.</p>${!g.eligible ? '<div class="callout">GDPI zerada: nota mínima individual ou elegibilidade não atendida.</div>' : ''}</div><div class="panel"><h2>Projeções brutas</h2>${a ? `${metric('13º bruto integral', currency(a.thirteenth.gross))}${metric('Folha de férias + terço · bruto', currency(a.vacation.gross))}${metric('Anual bruto estático', currency(a.gross))}<p class="field-help">${escape(a.assumptions)}</p>` : '<p>Projeção anual desativada.</p>'}<div class="callout">A remuneração de cargo comissionado depende da opção do servidor. Confira os requisitos de percepção da GDPI e a compatibilidade das funções.</div></div></div>
 <div class="panel breakdown"><h2>Fontes e limites da simulação</h2>${metric('Vigência disponibilizada', `${dateLabel(r.parameters.valid_from)} a ${dateLabel(r.parameters.valid_until)}`)}${metric('Conferência documental', r.parameters.verified_at)}<details><summary>Regras e ressalvas</summary><ul class="warning-list">${calculationNotes(
       r,
@@ -1369,11 +1469,9 @@ function renderRealResult(r) {
       .join(
         '',
       )}</ul></details><details><summary>Descontos desta competência</summary><ul><li>Não há informações suficientes para estimar os descontos desta competência. O valor exibido corresponde à remuneração bruta.</li></ul></details></div>`;
-  $$('.export').forEach((b) => b.addEventListener('click', () => exportResult(b.dataset.format)));
 }
 
-async function loadRealCatalog() {
-  const data = await api('/api/career-data');
+function renderRealCatalog(data) {
   const panel = document.createElement('div');
   panel.className = 'panel real-catalog';
   const families = ['DAD', 'GTED', 'DAI', 'GTEI', 'FGD', 'FGI'];
