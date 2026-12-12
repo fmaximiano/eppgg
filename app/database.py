@@ -1,7 +1,9 @@
 """Neon/PostgreSQL em produção; SQLite para desenvolvimento sem credenciais."""
 import os
+from datetime import date
+from functools import cached_property
 from pathlib import Path
-from sqlalchemy import JSON, String, create_engine, select, text
+from sqlalchemy import JSON, String, case, create_engine, select, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.engine import make_url
 from .schemas import Parameters, CareerData
@@ -36,7 +38,8 @@ def create_db(url=None):
         parsed = parsed.update_query_dict({'sslmode': sslmode})
     kwargs = {'connect_args': {'check_same_thread': False}} if parsed.get_backend_name() == 'sqlite' else {}
     engine = create_engine(parsed, pool_pre_ping=True, **kwargs)
-    return engine, sessionmaker(engine)
+    # O sessionmaker compartilha os dicionários internos apenas entre sessões deste banco.
+    return engine, sessionmaker(engine, info={'versions': {ParameterSet: {}, CareerDataSet: {}}})
 
 
 def store_parameters(session, p):
@@ -107,40 +110,64 @@ def store_career_data(session, p):
     session.commit()
 
 
-def current_career(session, day):
-    valid=[CareerData.model_validate(row.payload) for row in session.scalars(select(CareerDataSet))]
-    valid=[p for p in valid if p.valid_from <= day <= p.valid_until]
-    replaced={v for p in valid for v in p.supersedes}
+def _versions(session, table, model):
+    """Consulte as versões a cada requisição, transferindo só os JSONs ainda desconhecidos."""
+    cache = session.info['versions'][table]
+    payload = table.payload
+    if cache:
+        payload = case((table.version.in_(list(cache)), None), else_=table.payload)
+    versions = []
+    for version, data in session.execute(select(table.version, payload)):
+        if data is not None:
+            cache[version] = model.model_validate(data)
+        versions.append(cache[version])
+    return versions
+
+
+def _current(versions, day):
+    valid = [p for p in versions if p.valid_from <= day <= p.valid_until]
+    replaced = {v for p in valid for v in p.supersedes}
     return [p for p in valid if p.version not in replaced]
 
 
-def resolve_parameters(session, competence, mode):
-    from datetime import date
-    from .calculator import CalculationError
-    day = date.fromisoformat(competence + '-01')
-    if mode == 'real':
-        payroll=[Parameters.model_validate(row.payload) for row in session.scalars(select(ParameterSet))]
-        payroll=[p for p in payroll if p.status=='verified' and p.valid_from<=day<=p.valid_until]
-        replaced={v for p in payroll for v in p.supersedes}
-        payroll=[p for p in payroll if p.version not in replaced]
-        if len(payroll)>1:
-            raise CalculationError('Mais de uma versão de folha vigente; resolva a sobreposição dos parâmetros.')
-        if payroll:
-            return payroll[0]
-        valid=current_career(session,day)
-        if len(valid)!=1:
-            raise CalculationError('Nenhuma tabela remuneratória real única cadastrada para a competência.')
+class ParameterCatalog:
+    """Uma leitura por tabela e requisição. Trate as versões imutáveis como somente leitura."""
+
+    def __init__(self, session):
+        self.session = session
+
+    @cached_property
+    def payroll(self):
+        return _versions(self.session, ParameterSet, Parameters)
+
+    @cached_property
+    def career(self):
+        return _versions(self.session, CareerDataSet, CareerData)
+
+    def current_career(self, day):
+        return _current(self.career, day)
+
+    def resolve(self, competence, mode):
+        from .calculator import CalculationError
+        day = date.fromisoformat(competence + '-01')
+        status = 'demo' if mode == 'demo' else 'verified'
+        valid = _current((p for p in self.payroll if p.status == status), day)
+        if mode == 'real':
+            if len(valid) > 1:
+                raise CalculationError('Mais de uma versão de folha vigente; resolva a sobreposição dos parâmetros.')
+            if not valid:
+                valid = self.current_career(day)
+                if len(valid) != 1:
+                    raise CalculationError('Nenhuma tabela remuneratória real única cadastrada para a competência.')
+        if not valid:
+            raise CalculationError('Nenhuma tabela ' + ('demonstrativa' if mode == 'demo' else 'oficial auditada') + ' cadastrada para esta competência. Consulte Parâmetros e fontes.')
+        if len(valid) != 1:
+            raise CalculationError('Mais de um conjunto vigente: resolva a sobreposição de parâmetros.')
         return valid[0]
-    valid = [Parameters.model_validate(r.payload) for r in session.scalars(select(ParameterSet))]
-    valid = [p for p in valid if p.valid_from <= day <= p.valid_until
-             and (p.status == 'demo' if mode == 'demo' else p.status == 'verified')]
-    replaced={v for p in valid for v in p.supersedes}
-    valid=[p for p in valid if p.version not in replaced]
-    if not valid:
-        raise CalculationError('Nenhuma tabela ' + ('demonstrativa' if mode == 'demo' else 'oficial auditada') + ' cadastrada para esta competência. Consulte Parâmetros e fontes.')
-    if len(valid) != 1:
-        raise CalculationError('Mais de um conjunto vigente: resolva a sobreposição de parâmetros.')
-    return valid[0]
+
+
+def resolve_parameters(session, competence, mode):
+    return ParameterCatalog(session).resolve(competence, mode)
 
 
 def database_health(engine):

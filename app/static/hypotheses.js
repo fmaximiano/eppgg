@@ -38,10 +38,11 @@
 
   function cancel(card) {
     clearTimeout(card.timer);
+    card.controller?.abort();
     card.sequence = (card.sequence || 0) + 1;
   }
 
-  function schedule(card, delay = 500) {
+  function schedule(card, delay = 250) {
     cancel(card);
     if (!base) return;
     $('.hyp-result', card).innerHTML = '<p class="field-help">Atualizando…</p>';
@@ -57,7 +58,7 @@
       for (const input of $$('[data-param]', card))
         if (!input.checkValidity()) throw new Error('Confira os valores deste cenário.');
       const body = {
-        scenario: scenario(),
+        scenario: base.scenario,
         kind: card.dataset.kind,
         level: param('level').value || null,
         grade: param('grade').value || null,
@@ -68,7 +69,8 @@
       output.innerHTML = `<p class="field-help">${
         body.kind === 'inflation' ? 'Consultando o IPCA e calculando…' : 'Calculando…'
       }</p>`;
-      const result = await api('/api/hypotheses', body);
+      card.controller = new AbortController();
+      const result = await api('/api/hypotheses', body, card.controller);
       if (sequence === card.sequence) render(card, result);
     } catch (error) {
       if (sequence !== card.sequence) return;
@@ -147,9 +149,13 @@
     }
     stale = false;
     loadTable();
+    const loading = $('#result').dataset.loading;
+    if (loading) base = null;
     if (!base) {
-      summary.textContent = 'Cenário incompleto';
-      status.textContent = 'Complete os dados na Calculadora para simular as hipóteses.';
+      summary.textContent = loading || 'Cenário incompleto';
+      status.textContent = loading
+        ? 'As hipóteses serão atualizadas em seguida.'
+        : 'Complete os dados na Calculadora para simular as hipóteses.';
       for (const card of cards) {
         cancel(card);
         $('.hyp-result', card).replaceChildren();
@@ -169,6 +175,6 @@
     refresh();
   });
   document.addEventListener('tab:shown', (event) => {
-    if (event.detail === 'hypotheses' && stale) refresh();
+    if (event.detail === 'hypotheses' && (stale || $('#result').dataset.loading)) refresh();
   });
 }

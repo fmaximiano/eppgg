@@ -440,6 +440,43 @@ th:last-child {
   box-shadow: var(--shadow-toast);
   font-size: var(--text-sm);
   z-index: 5;
+  width: max-content;
+  pointer-events: none;
+}
+.activity {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  border-radius: var(--radius);
+  background: var(--teal);
+  color: var(--on-teal);
+}
+.activity:empty {
+  padding: 0;
+}
+.activity:not(:empty) + .toast {
+  margin-bottom: var(--space-9);
+}
+.activity:not(:empty)::before {
+  content: "";
+  width: var(--space-4);
+  height: var(--space-4);
+  flex-shrink: 0;
+  border: var(--space-half) solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+#result[aria-busy="true"] {
+  opacity: 0.6;
+}
+button[aria-busy="true"] {
+  cursor: progress;
 }
 
 /* Linhas de métrica e números de destaque */
@@ -1190,6 +1227,7 @@ footer strong {
 /* 8. Legislação e fontes --------------------------------------------------- */
 #sources-content {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-6);
 }
 .sources-grid {
@@ -1647,6 +1685,9 @@ footer strong {
 
 /* 13. Movimento reduzido e impressão --------------------------------------- */
 @media (prefers-reduced-motion: reduce) {
+  .activity:not(:empty)::before {
+    animation: none;
+  }
   * {
     transition: none !important;
   }
