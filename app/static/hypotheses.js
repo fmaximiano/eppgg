@@ -11,17 +11,16 @@
   const monthLabel = (value) => value.split('-').reverse().join('/');
   let base = null; // último resultado válido da Calculadora
   let stale = true;
-  let tableLoaded = false;
 
   for (const card of cards) {
-    const levels = [
-      'I',
-      'II',
-      'III',
-      'IV',
-      'V',
-      ...(card.dataset.kind === 'level_vi' ? ['VI'] : []),
-    ];
+    const extraLevels = card.dataset.levels?.split(',') || [];
+    const levels = ['I', 'II', 'III', 'IV', 'V', ...extraLevels];
+    if (extraLevels.length) {
+      const details = $('details', card);
+      details.addEventListener('toggle', () => {
+        if (details.open) loadTable(card, extraLevels.at(-1).toLowerCase());
+      });
+    }
     $('.hyp-position', card).innerHTML = `<div class="field-row">
       <label>Nível simulado<select data-param="level"><option value="">Nível atual</option>${levels
         .map((level) => `<option>${level}</option>`)
@@ -126,19 +125,22 @@
     );
   }
 
-  async function loadTable() {
-    if (tableLoaded) return;
-    tableLoaded = true;
+  async function loadTable(card, level) {
+    const table = $('tbody', card);
+    if (table.dataset.loaded) return;
+    table.dataset.loaded = 'true';
+    table.innerHTML = '<tr><td colspan="4">Carregando…</td></tr>';
     try {
-      const rows = await api('/api/hypotheses/level-vi');
-      $('#hyp-level-vi').innerHTML = rows
+      const rows = await api(`/api/hypotheses/level-${level}`);
+      table.innerHTML = rows
         .map(
           (row) =>
             `<tr><td>${escape(row.grade)}</td><td>${currency(row.salary)}</td><td>${row.points}</td><td>${row.variable_points}</td></tr>`,
         )
         .join('');
     } catch {
-      tableLoaded = false;
+      table.innerHTML = '<tr><td colspan="4">Falha ao carregar. Reabra a tabela para tentar novamente.</td></tr>';
+      delete table.dataset.loaded;
     }
   }
 
@@ -148,7 +150,6 @@
       return;
     }
     stale = false;
-    loadTable();
     const loading = $('#result').dataset.loading;
     if (loading) base = null;
     if (!base) {
