@@ -39,7 +39,24 @@ LEVEL_VI = (
     ("J", "16378.63", "3410"),
 )
 
+LEVEL_VII = (
+    ("A", "15662.18", "3644"),
+    ("B", "16080.41", "3678"),
+    ("C", "16509.13", "3712"),
+    ("D", "16948.44", "3746"),
+    ("E", "17398.52", "3780"),
+    ("F", "17859.49", "3814"),
+    ("G", "18331.47", "3848"),
+    ("H", "18814.62", "3882"),
+    ("I", "19309.10", "3916"),
+    ("J", "19815.01", "3950"),
+)
+
+LEVEL_TABLES = {"VI": LEVEL_VI, "VII": LEVEL_VII}
+EXTRA_LEVELS = {"level_vi": ("VI",), "level_vii": ("VI", "VII")}
+
 TITLES = {
+    "level_vii": "Criação do nível VII",
     "level_vi": "Criação do nível VI",
     "incorporation": "Incorporação total da GDPI",
     "increase": "Aumento do vencimento básico",
@@ -55,9 +72,9 @@ class HypothesisRequest(BaseModel):
     )
 
     scenario: Scenario
-    kind: Literal["level_vi", "incorporation", "increase", "inflation"]
+    kind: Literal["level_vi", "level_vii", "incorporation", "increase", "inflation"]
 
-    level: Literal["I", "II", "III", "IV", "V", "VI"] | None = None
+    level: Literal["I", "II", "III", "IV", "V", "VI", "VII"] | None = None
     grade: str | None = Field(default=None, pattern=r"^[A-J]$")
 
     combine_gdpi: bool = False
@@ -69,15 +86,12 @@ class HypothesisRequest(BaseModel):
         if self.scenario.mode not in ("real", "official"):
             raise ValueError("Utilize os dados reais da carreira.")
 
-        if self.level == "VI" and self.kind != "level_vi":
-            raise ValueError(
-                "O nível VI está disponível no cenário de criação desse nível."
-            )
+        extra_levels = EXTRA_LEVELS.get(self.kind, ())
+        if self.level in LEVEL_TABLES and self.level not in extra_levels:
+            raise ValueError(f"O nível {self.level} não está disponível neste cenário.")
 
-        if self.combine_gdpi and self.kind != "level_vi":
-            raise ValueError(
-                "A combinação com incorporação está disponível no cenário do nível VI."
-            )
+        if self.combine_gdpi and not extra_levels:
+            raise ValueError("A combinação com incorporação exige a criação de um nível.")
 
         return self
 
@@ -166,9 +180,7 @@ def accumulated_ipca(months):
     }
 
 
-def reference_salary(parameters, with_level_vi):
-    last_level = "VI" if with_level_vi else "V"
-
+def reference_salary(parameters, last_level):
     position = next(
         (
             item
@@ -203,11 +215,9 @@ def run_hypothesis(body: HypothesisRequest, request: Request):
         baseline = calculate(body.scenario, original)
         parameters = original.model_copy(deep=True)
 
-        with_level_vi = body.kind == "level_vi"
-        incorporate = (
-            body.kind == "incorporation"
-            or with_level_vi and body.combine_gdpi
-        )
+        extra_levels = EXTRA_LEVELS.get(body.kind, ())
+        last_level = extra_levels[-1] if extra_levels else "V"
+        incorporate = body.kind == "incorporation" or body.combine_gdpi
 
         assumptions = [
             "Simulação hipotética, sem alteração das tabelas vigentes.",
@@ -221,20 +231,10 @@ def run_hypothesis(body: HypothesisRequest, request: Request):
             ),
         ]
 
-        if with_level_vi:
+        for level in extra_levels:
             parameters.positions.extend(
-                Position(
-                    level="VI",
-                    grade=grade,
-                    salary=D(salary),
-                    points=D(points),
-                )
-                for grade, salary, points in LEVEL_VI
-            )
-
-            assumptions.append(
-                "O vencimento VI-J, de R$ 16.378,63, passa a ser "
-                "a referência da GDPI em todos os níveis."
+                Position(level=level, grade=grade, salary=D(salary), points=D(points))
+                for grade, salary, points in LEVEL_TABLES[level]
             )
 
         inflation = None
@@ -265,9 +265,16 @@ def run_hypothesis(body: HypothesisRequest, request: Request):
             ]
 
         parameters.gdpi_reference_salary = reference_salary(
-            parameters, with_level_vi
+            parameters, last_level
         )
         reference_before_incorporation = parameters.gdpi_reference_salary
+
+        if extra_levels:
+            amount = f"{reference_before_incorporation:,.2f}".translate(str.maketrans(",.", ".,"))
+            assumptions.append(
+                f"O vencimento {last_level}-J, de R$ {amount}, passa a ser "
+                "a referência da GDPI em todos os níveis."
+            )
 
         incorporated = {}
 
@@ -293,7 +300,7 @@ def run_hypothesis(body: HypothesisRequest, request: Request):
             parameters.positions = positions
             parameters.gdpi_factor = D("0")
             parameters.gdpi_reference_salary = reference_salary(
-                parameters, with_level_vi
+                parameters, last_level
             )
 
             assumptions.append(
@@ -354,7 +361,7 @@ def run_hypothesis(body: HypothesisRequest, request: Request):
         ]
 
         title = TITLES[body.kind]
-        if with_level_vi and incorporate:
+        if extra_levels and incorporate:
             title += " + incorporação total da GDPI"
 
         annual_difference = None
@@ -404,8 +411,8 @@ def run_hypothesis(body: HypothesisRequest, request: Request):
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@router.get("/api/hypotheses/level-vi")
-def level_vi_table():
+@router.get("/api/hypotheses/level-{level}")
+def level_table(level: Literal["vi", "vii"]):
     return [
         {
             "grade": grade,
@@ -413,7 +420,7 @@ def level_vi_table():
             "points": int(points),
             "variable_points": int(points) // 2,
         }
-        for grade, salary, points in LEVEL_VI
+        for grade, salary, points in LEVEL_TABLES[level.upper()]
     ]
 
 

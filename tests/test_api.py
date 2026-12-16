@@ -247,3 +247,35 @@ def test_cached_versions_follow_new_imports_and_are_isolated_per_database(client
     assert updated['parameters']['version'] == 'new-table'
     assert updated['monthly']['gross'] != initial['monthly']['gross']
     assert client.get('/api/parameters?mode=real').json()['positions'][0]['salary'] == '5000'
+
+
+def test_level_vii_table_and_reference(client):
+    table = client.get('/api/hypotheses/level-vii').json()
+    assert [row['grade'] for row in table] == list('ABCDEFGHIJ')
+    assert table[0] == dict(grade='A', salary='15662.18', points=3644, variable_points=1822)
+    assert table[-1] == dict(grade='J', salary='19815.01', points=3950, variable_points=1975)
+    scenario = {'mode': 'real', 'competence': '2026-01'}
+    for level in ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII']:
+        payload = dict(scenario=scenario, kind='level_vii', level=level, grade='A')
+        result = client.post('/api/hypotheses', json=payload).json()
+        assert result['gdpi']['reference_salary'] == '19815.01'
+        assert result['scenario']['level'] == level
+    payload.update(kind='level_vi', level='VI')
+    assert client.post('/api/hypotheses', json=payload).json()['gdpi']['reference_salary'] == '16378.63'
+    assert client.post('/api/calculate', json=scenario).json()['gdpi']['reference_salary'] == '13538.20'
+    for kind, level in [('level_vi', 'VII'), ('increase', 'VI'), ('incorporation', 'VII')]:
+        payload.update(kind=kind, level=level)
+        assert client.post('/api/hypotheses', json=payload).status_code == 422
+
+
+def test_level_vii_optional_incorporation(client):
+    scenario = dict(mode='real', competence='2026-01', adi=80, gdpi_evaluation='no_institutional')
+    payload = dict(scenario=scenario, kind='level_vii', level='VII', grade='J')
+    for combine, salary, variable in [(False, '19815.01', '21915.40'), (True, '47209.26', '0.00')]:
+        result = client.post('/api/hypotheses', json={**payload, 'combine_gdpi': combine}).json()
+        hypothesis = result['hypothesis']
+        assert hypothesis['gdpi_reference_before_incorporation'] == '19815.01'
+        assert D(hypothesis['incorporated_amount']) == (D('27394.25') if combine else 0)
+        earnings = {row['name']: row['amount'] for row in result['monthly']['earnings']}
+        assert earnings['Vencimento básico'] == salary
+        assert earnings['GDPI'] == variable

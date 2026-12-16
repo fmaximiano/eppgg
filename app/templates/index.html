@@ -661,16 +661,19 @@
           máxima de cada posição.
         </p>
         <div class="hyp-grid">
-          <article class="panel hyp-card" data-kind="level_vi">
-            <h3>1. Criação do nível VI</h3>
-            <p>Inclui o novo nível e utiliza o VI-J como referência da GDPI de toda a carreira.</p>
+          {% for kind, levels in extra_levels.items() %}
+          {% set level = levels[-1] %}
+          <article class="panel hyp-card" data-kind="{{ kind }}" data-levels="{{ levels|join(',') }}">
+            <h3>{{ loop.index }}. Criação do nível {{ level }}</h3>
+            <p>Inclui {{ 'os níveis VI e VII' if level == 'VII' else 'o nível VI' }} e utiliza o
+              {{ level }}-J como referência da GDPI de toda a carreira.</p>
             <div class="hyp-position"></div>
             <label class="check">
               <input type="checkbox" data-param="combine_gdpi" />
-              Também incorporar toda a GDPI
+              Também incorporar a GDPI variável máxima
             </label>
             <details>
-              <summary>Tabela hipotética do nível VI</summary>
+              <summary>Tabela hipotética do nível {{ level }}</summary>
               <div class="table-scroll">
                 <table class="hyp-table">
                   <thead>
@@ -681,14 +684,15 @@
                       <th>Variáveis · 50%</th>
                     </tr>
                   </thead>
-                  <tbody id="hyp-level-vi"></tbody>
+                  <tbody id="hyp-level-{{ level|lower }}"></tbody>
                 </table>
               </div>
             </details>
             <div class="hyp-result" aria-live="polite"></div>
           </article>
+          {% endfor %}
           <article class="panel hyp-card" data-kind="incorporation">
-            <h3>2. Incorporação total da GDPI</h3>
+            <h3>3. Incorporação total da GDPI</h3>
             <p>
               A GDPI máxima passa a integrar o vencimento básico. Não permanece parcela variável.
             </p>
@@ -696,7 +700,7 @@
             <div class="hyp-result" aria-live="polite"></div>
           </article>
           <article class="panel hyp-card" data-kind="increase">
-            <h3>3. Aumento do vencimento básico</h3>
+            <h3>4. Aumento do vencimento básico</h3>
             <p>Aplica o percentual à tabela de vencimentos e atualiza a referência da GDPI.</p>
             <div class="hyp-position"></div>
             <label>
@@ -714,7 +718,7 @@
             <div class="hyp-result" aria-live="polite"></div>
           </article>
           <article class="panel hyp-card" data-kind="inflation">
-            <h3>4. Reposição inflacionária</h3>
+            <h3>5. Reposição inflacionária</h3>
             <p>
               Atualiza o vencimento básico e a referência da GDPI pelo IPCA dos últimos meses
               publicados.

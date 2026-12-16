@@ -19,7 +19,7 @@ from .database import create_db, initialize, database_health, resolve_parameters
 from .schemas import Scenario, CompareRequest, RetroRequest, CareerRequest, CareerActRequest, Parameters, CareerData
 from .schemas import RRARequest, MultipleEmploymentsRequest
 from .special_payroll import calculate_rra, consolidate_employments
-from .hypotheses import router as hypotheses_router
+from .hypotheses import EXTRA_LEVELS, router as hypotheses_router
 
 ROOT = Path(__file__).parent
 
@@ -76,7 +76,7 @@ def create_app(database_url=None):
 
     @app.get('/', response_class=HTMLResponse)
     def home(request: Request):
-        return templates.TemplateResponse(request=request, name='index.html')
+        return templates.TemplateResponse(request=request, name='index.html', context={'extra_levels': EXTRA_LEVELS})
 
     @app.get('/health')
     def health():
