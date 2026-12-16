@@ -15,22 +15,25 @@
   for (const card of cards) {
     const extraLevels = card.dataset.levels?.split(',') || [];
     const levels = ['I', 'II', 'III', 'IV', 'V', ...extraLevels];
-    if (extraLevels.length) {
+    const newLevel = extraLevels.at(-1);
+    if (newLevel) {
       const details = $('details', card);
       details.addEventListener('toggle', () => {
-        if (details.open) loadTable(card, extraLevels.at(-1).toLowerCase());
+        if (details.open) loadTable(card, newLevel.toLowerCase());
       });
     }
     $('.hyp-position', card).innerHTML = `<div class="field-row">
-      <label>Nível simulado<select data-param="level"><option value="">Nível atual</option>${levels
-        .map((level) => `<option>${level}</option>`)
-        .join('')}</select></label>
+      <label>Nível simulado<select data-param="level"></select></label>
       <label>Grau simulado<select data-param="grade"><option value="">Grau atual</option>${[
         ...'ABCDEFGHIJ',
       ]
         .map((grade) => `<option>${grade}</option>`)
         .join('')}</select></label>
     </div>`;
+    const select = $('[data-param="level"]', card);
+    if (!newLevel) select.add(new Option('Nível atual', ''));
+    for (const level of levels) select.add(new Option(level, level));
+    select.value = newLevel || '';
     card.addEventListener('input', () => schedule(card));
     card.addEventListener('change', () => schedule(card));
   }
